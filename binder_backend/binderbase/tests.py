@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import tempfile
+import urllib.error
 from unittest import mock
 
 from django.core.management import call_command
@@ -22,6 +23,7 @@ from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 
 from binderbase import accessions, structure
+from binderbase.management.commands import import_run as import_run_module
 from binderbase.models import Binder, BinderRun, Protein
 
 # ---------------------------------------------------------------------------
@@ -2209,3 +2211,197 @@ class BackfillProteinAssetsTestCase(TestCase):
                 call_command("backfill_protein_assets", what="cif", delay=0, stdout=io.StringIO())
         self.protein.refresh_from_db()
         self.assertEqual(self.protein.cif_path.name, "proteins/O00115/model.cif")
+
+
+class AlphaFoldRetryTests(TestCase):
+    """The EBI lookup retries transient failures and gives up on real ones.
+
+    These exercise _fetch_alphafold directly rather than through the command,
+    because the command-level tests patch it out wholesale.
+    """
+
+    def setUp(self):
+        # Never actually sleep: the backoff is 1+3+9s and this runs in CI.
+        p = mock.patch("binderbase.management.commands.import_run.time.sleep")
+        self.sleep = p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _ok_response():
+        payload = json.dumps([{
+            "sequence": "MKV",
+            "gene": "FOO",
+            "uniprotDescription": "Foo protein",
+            "organismScientificName": "Homo sapiens",
+            "cifUrl": "https://example.invalid/model.cif",
+            "paeDocUrl": "https://example.invalid/pae.json",
+        }]).encode()
+        resp = mock.MagicMock()
+        resp.read.return_value = payload
+        resp.__enter__ = lambda self: self
+        resp.__exit__ = lambda self, *a: False
+        return resp
+
+    def test_transient_dns_failure_is_retried_then_succeeds(self):
+        """The exact failure seen in production: Errno -2, then recovery."""
+        dns = urllib.error.URLError(OSError(-2, "Name or service not known"))
+        with mock.patch(
+            "binderbase.management.commands.import_run.urllib.request.urlopen",
+            side_effect=[dns, dns, self._ok_response()],
+        ) as urlopen:
+            data = import_run_module._fetch_alphafold("Q53RT3")
+
+        self.assertEqual(data["gene_name"], "FOO")
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 3])
+
+    def test_exhausted_retries_raise_the_narrow_type(self):
+        dns = urllib.error.URLError(OSError(-2, "Name or service not known"))
+        with mock.patch(
+            "binderbase.management.commands.import_run.urllib.request.urlopen",
+            side_effect=dns,
+        ) as urlopen:
+            with self.assertRaises(import_run_module.AlphaFoldUnavailable) as ctx:
+                import_run_module._fetch_alphafold("Q53RT3")
+
+        self.assertEqual(urlopen.call_count, import_run_module.ALPHAFOLD_ATTEMPTS)
+        self.assertIn("after 4 attempts", str(ctx.exception))
+
+    def test_alphafold_unavailable_is_still_a_command_error(self):
+        """Callers that do not opt in keep the old abort behaviour."""
+        self.assertTrue(
+            issubclass(import_run_module.AlphaFoldUnavailable, CommandError)
+        )
+
+    def test_404_is_not_retried(self):
+        """A missing accession is a fact, not a network blip."""
+        missing = urllib.error.HTTPError(
+            "https://example.invalid", 404, "Not Found", {}, None
+        )
+        with mock.patch(
+            "binderbase.management.commands.import_run.urllib.request.urlopen",
+            side_effect=missing,
+        ) as urlopen:
+            with self.assertRaises(CommandError) as ctx:
+                import_run_module._fetch_alphafold("Q00000")
+
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(self.sleep.call_count, 0)
+        self.assertNotIsInstance(
+            ctx.exception, import_run_module.AlphaFoldUnavailable
+        )
+
+    def test_503_is_retried(self):
+        """A server-side blip is transient."""
+        down = urllib.error.HTTPError(
+            "https://example.invalid", 503, "Service Unavailable", {}, None
+        )
+        with mock.patch(
+            "binderbase.management.commands.import_run.urllib.request.urlopen",
+            side_effect=[down, self._ok_response()],
+        ) as urlopen:
+            data = import_run_module._fetch_alphafold("Q53RT3")
+
+        self.assertEqual(data["length"], 3)
+        self.assertEqual(urlopen.call_count, 2)
+
+
+class AlphaFoldOutageDoesNotAbortBatchTests(TestCase):
+    """One unreachable accession must not discard the rest of the import.
+
+    The production failure: importing 1,800 runs, accession Q53RT3 hit
+    "[Errno -2] Name or service not known", CommandError propagated out of
+    handle(), and every run after it in the scan was never attempted.
+    """
+
+    OTHER_UNIPROT = "Q53RT3"
+    OTHER_RUN = f"{OTHER_UNIPROT}-NEURL1_HPA044204-20261021"
+
+    def setUp(self):
+        self.media = tempfile.mkdtemp(prefix="binderbase-outage-")
+        self.addCleanup(shutil.rmtree, self.media, ignore_errors=True)
+
+        def fake_download(url, dest):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "w") as fh:
+                fh.write("stub")
+
+        p = mock.patch(
+            "binderbase.management.commands.import_run._download_file",
+            side_effect=fake_download,
+        )
+        p.start()
+        self.addCleanup(p.stop)
+        p2 = mock.patch(
+            "binderbase.management.commands.import_run._fetch_biological_function",
+            return_value=None,
+        )
+        p2.start()
+        self.addCleanup(p2.stop)
+
+        # Two runs: the good one and the one whose accession is unreachable.
+        _write_run(self.media)
+        other = _write_run(self.media, name=self.OTHER_RUN)
+        with open(os.path.join(other, "meta.json"), "w") as fh:
+            fh.write(
+                '{"UniProt ID": "%s", "Run date": "2026-10-21",'
+                ' "Algorithm": "BlitzGen 1.0.0", "Hardware": "A100",'
+                ' "Hotspot residues": "144-205"}' % self.OTHER_UNIPROT
+            )
+
+    def _run_import(self):
+        def by_accession(uniprot_id):
+            if uniprot_id == self.OTHER_UNIPROT:
+                raise import_run_module.AlphaFoldUnavailable(
+                    f"AlphaFold lookup failed for {uniprot_id} after 4 attempts: "
+                    f"<urlopen error [Errno -2] Name or service not known>"
+                )
+            return dict(FAKE_ALPHAFOLD)
+
+        out = io.StringIO()
+        with mock.patch(
+            "binderbase.management.commands.import_run._fetch_alphafold",
+            side_effect=by_accession,
+        ):
+            with override_settings(MEDIA_ROOT=self.media):
+                call_command("import_run", stdout=out)
+        return out.getvalue()
+
+    def test_good_run_still_imports(self):
+        """This is the whole point: the batch does not die."""
+        output = self._run_import()
+        self.assertEqual(BinderRun.objects.count(), 1)
+        self.assertEqual(BinderRun.objects.get().protein.uniprot_id, UNIPROT)
+        self.assertIn("Imported: 1", output)
+
+    def test_unreachable_run_is_named_as_deferred(self):
+        output = self._run_import()
+        self.assertIn("deferred", output)
+        self.assertIn(self.OTHER_RUN, output)
+
+    def test_deferred_run_writes_nothing(self):
+        """Nothing half-written, so the next pass sees a clean absence."""
+        self._run_import()
+        self.assertFalse(
+            Protein.objects.filter(uniprot_id=self.OTHER_UNIPROT).exists()
+        )
+        self.assertFalse(
+            BinderRun.objects.filter(run_dir__contains=self.OTHER_RUN).exists()
+        )
+
+    def test_rerun_picks_up_the_deferred_run(self):
+        """Re-running once the network is back imports it, as the hint says."""
+        self._run_import()
+        self.assertEqual(BinderRun.objects.count(), 1)
+
+        out = io.StringIO()
+        with mock.patch(
+            "binderbase.management.commands.import_run._fetch_alphafold",
+            return_value=dict(FAKE_ALPHAFOLD),
+        ):
+            with override_settings(MEDIA_ROOT=self.media):
+                call_command("import_run", stdout=out)
+
+        self.assertEqual(BinderRun.objects.count(), 2)
+        self.assertIn("Imported: 1", out.getvalue())

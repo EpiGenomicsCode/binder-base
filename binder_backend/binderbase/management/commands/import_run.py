@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 
@@ -43,13 +45,74 @@ CSV_COLUMN_MAP = {
 }
 
 
+#: Attempts (including the first) and the backoff before each retry, in
+#: seconds. The EBI API intermittently fails DNS resolution or times out on a
+#: long import -- "Name or service not known" on one accession out of a few
+#: hundred. Those recover on their own within seconds, which is why re-running
+#: the command has always fixed them; retrying in place does the same thing
+#: without a human watching a 1,800-run import.
+ALPHAFOLD_ATTEMPTS = 4
+ALPHAFOLD_BACKOFF = (1, 3, 9)
+
+
+class AlphaFoldUnavailable(CommandError):
+    """The AlphaFold API could not be reached, after retries.
+
+    Subclasses CommandError deliberately: any caller that does not know about
+    this type keeps the old abort-the-command behaviour, so import_meta_json
+    is unaffected. import_run catches it specifically to skip one run and
+    carry on, because a transient DNS failure on accession 412 of 1,800 is
+    not a reason to discard the other 1,388.
+    """
+
+
+def _is_transient(exc):
+    """True if retrying `exc` could plausibly succeed.
+
+    A 404 means the accession has no AlphaFold entry -- a fact about the
+    protein, not the network -- so it fails immediately rather than burning
+    13 seconds of backoff to be told the same thing four times.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 425, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    return isinstance(exc, (TimeoutError, OSError))
+
+
+#: Distinguishes "no response yet" from a response that is literally null.
+#: `data is None` would conflate the two and then read an unbound `last`.
+_UNSET = object()
+
+
 def _fetch_alphafold(uniprot_id):
     url = ALPHAFOLD_API.format(uniprot_id)
-    try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            data = json.loads(resp.read())
-    except Exception as exc:
-        raise CommandError(f"AlphaFold lookup failed for {uniprot_id}: {exc}")
+    data = _UNSET
+    last = RuntimeError("no attempts made")
+    for attempt in range(ALPHAFOLD_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                data = json.loads(resp.read())
+            break
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if attempt == ALPHAFOLD_ATTEMPTS - 1 or not _is_transient(exc):
+                break
+            delay = ALPHAFOLD_BACKOFF[min(attempt, len(ALPHAFOLD_BACKOFF) - 1)]
+            logger.warning(
+                "AlphaFold lookup for %s failed (%s); retrying in %ss "
+                "[attempt %d/%d]",
+                uniprot_id, exc, delay, attempt + 1, ALPHAFOLD_ATTEMPTS,
+            )
+            time.sleep(delay)
+
+    if data is _UNSET:
+        if _is_transient(last):
+            raise AlphaFoldUnavailable(
+                f"AlphaFold lookup failed for {uniprot_id} after "
+                f"{ALPHAFOLD_ATTEMPTS} attempts: {last}"
+            )
+        raise CommandError(f"AlphaFold lookup failed for {uniprot_id}: {last}")
 
     entry = data[0]
     sequence = entry.get("sequence", "")
@@ -467,6 +530,9 @@ class Command(BaseCommand):
 
         imported = 0
         skipped = 0
+        # Runs skipped for a reason that a later run of this command may well
+        # resolve, as opposed to ones skipped because they are malformed.
+        deferred = []
 
         for entry in os.scandir(runs_root):
             if not entry.is_dir():
@@ -549,7 +615,19 @@ class Command(BaseCommand):
 
             if not Protein.objects.filter(uniprot_id=uniprot_id).exists():
                 self.stdout.write(f"Fetching AlphaFold data for: {uniprot_id} ...")
-            protein, created = get_or_create_protein(uniprot_id)
+            # A transient AlphaFold outage costs this run, not the import.
+            # Re-running the command picks it up: nothing was written, so the
+            # run is simply still absent from the database next time round.
+            try:
+                protein, created = get_or_create_protein(uniprot_id)
+            except AlphaFoldUnavailable as exc:
+                self.stdout.write(self.style.WARNING(
+                    f"Skipping (AlphaFold unreachable, re-run to retry): "
+                    f"{entry.name}: {exc}"
+                ))
+                deferred.append(entry.name)
+                skipped += 1
+                continue
             if created:
                 self.stdout.write(
                     f"Created Protein: {uniprot_id} ({protein.protein_name})"
@@ -620,8 +698,20 @@ class Command(BaseCommand):
             ))
             imported += 1
 
+        if deferred:
+            # Named, not just counted: the whole point is that these are worth
+            # another pass, and an operator should not have to grep back
+            # through a 1,800-run log to find out which ones.
+            self.stdout.write(self.style.WARNING(
+                f"\n{len(deferred)} run(s) deferred -- AlphaFold was unreachable. "
+                f"Re-run this command to pick them up:"
+            ))
+            for name in deferred:
+                self.stdout.write(self.style.WARNING(f"    {name}"))
+
         self.stdout.write(self.style.SUCCESS(
             f"\nDone. Imported: {imported}  Skipped: {skipped}"
+            + (f"  (of which deferred: {len(deferred)})" if deferred else "")
         ))
 
     def _import_binders(self, run, designs_dir, csv_path):
